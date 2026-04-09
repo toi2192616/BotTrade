@@ -15,9 +15,8 @@ namespace BotTr.Service
         public PaperTrade CurrentTrade { get; private set; }
         public TradeSignal PendingSignal { get; private set; }
         public TradeSignal PendingSetup { get; set; }
-
-
         public DateTime PendingTime { get; set; }
+
         // ===== CONFIG =====
         private const decimal RR_BE = 1.0m;         // RR để dời BE
         private const decimal TRAIL_PERCENT = 0.1m; // trailing 0.1%
@@ -39,10 +38,11 @@ namespace BotTr.Service
                     OpenTime = DateTime.UtcNow
                 };
 
-                Console.WriteLine($"OPEN {s.Type} @ {s.Entry} | SL={s.SL} TP={s.TP}");
+                LogTrade("OPEN", CurrentTrade);
             }
         }
 
+        // ===== SET PENDING SIGNAL =====
         public void SetPending(TradeSignal signal)
         {
             lock (_lock)
@@ -51,37 +51,33 @@ namespace BotTr.Service
                     return;
 
                 PendingSignal = signal;
+                PendingTime = DateTime.UtcNow;
 
-                Console.WriteLine($"WAIT {signal.Type} | Zone: {signal.EntryZoneLow} - {signal.EntryZoneHigh}");
+                LogPending("SETUP", signal);
             }
         }
 
         // ===== UPDATE PRICE (REALTIME) =====
-        public void UpdatePrice(decimal price)
+        public void UpdatePrice(decimal price, List<Candle> btc = null, List<Candle> eth = null)
         {
-            // ===== TIMEOUT SIGNAL =====
-            double timeoutMinutes = 5 * 2; // 2 cây nến M5
-            if (PendingSignal != null
-                && (DateTime.UtcNow - PendingTime).TotalMinutes > timeoutMinutes)
-            {
-                Console.WriteLine("PENDING EXPIRED");
-                PendingSignal = null;
-            }
-
             lock (_lock)
             {
-                // ===== 1. CHECK ENTRY ZONE =====
+                // ===== 1. TIMEOUT PENDING =====
+                if (PendingSignal != null && (DateTime.UtcNow - PendingTime).TotalMinutes > 10)
+                {
+                    LogPending("EXPIRED", PendingSignal);
+                    PendingSignal = null;
+                }
+
+                // ===== 2. CHECK ENTRY =====
                 if (PendingSignal != null && (CurrentTrade == null || CurrentTrade.IsClosed))
                 {
                     var s = PendingSignal;
 
                     // BUY
-                    if (s.Type == "WAIT_BUY"
-                        && price >= s.EntryZoneLow
-                        && price <= s.EntryZoneHigh)
+                    if (s.Type == "WAIT_BUY" && price >= s.EntryZoneLow && price <= s.EntryZoneHigh)
                     {
-                        Console.WriteLine($"ENTRY BUY @ {price}");
-
+                        s.Entry = price;
                         OpenTrade(new TradeSignal
                         {
                             Type = "BUY",
@@ -89,18 +85,14 @@ namespace BotTr.Service
                             SL = s.SL,
                             TP = s.TP
                         });
-
                         PendingSignal = null;
                         return;
                     }
 
                     // SELL
-                    if (s.Type == "WAIT_SELL"
-                        && price <= s.EntryZoneHigh
-                        && price >= s.EntryZoneLow)
+                    if (s.Type == "WAIT_SELL" && price <= s.EntryZoneHigh && price >= s.EntryZoneLow)
                     {
-                        Console.WriteLine($"ENTRY SELL @ {price}");
-
+                        s.Entry = price;
                         OpenTrade(new TradeSignal
                         {
                             Type = "SELL",
@@ -108,19 +100,17 @@ namespace BotTr.Service
                             SL = s.SL,
                             TP = s.TP
                         });
-
                         PendingSignal = null;
                         return;
                     }
                 }
 
-                // ===== 2. UPDATE TRADE =====
-                if (CurrentTrade == null || CurrentTrade.IsClosed)
-                    return;
+                // ===== 3. UPDATE TRADE =====
+                if (CurrentTrade == null || CurrentTrade.IsClosed) return;
 
                 var t = CurrentTrade;
 
-                // TP / SL
+                // ===== 3.1 TP / SL =====
                 if (t.Type == "BUY")
                 {
                     if (price >= t.TP) { Close(price, "TP"); return; }
@@ -132,7 +122,36 @@ namespace BotTr.Service
                     if (price >= t.SL) { Close(price, "SL"); return; }
                 }
 
-                // BE + trailing giữ nguyên
+                // ===== 3.2 TRAILING STOP =====
+                if (t.Type == "BUY")
+                {
+                    var newSL = t.Entry * (1 + TRAIL_PERCENT / 100);
+                    if (price > t.Entry && newSL > t.SL)
+                    {
+                        t.SL = newSL;
+                        LogTrade("TRAIL SL", t);
+                    }
+                }
+                else
+                {
+                    var newSL = t.Entry * (1 - TRAIL_PERCENT / 100);
+                    if (price < t.Entry && newSL < t.SL)
+                    {
+                        t.SL = newSL;
+                        LogTrade("TRAIL SL", t);
+                    }
+                }
+
+                // ===== 3.3 BE LOGIC =====
+                var rrAchieved = Math.Abs(price - t.Entry) / Math.Abs(t.Entry - t.SL);
+                if (rrAchieved >= RR_BE)
+                {
+                    t.SL = t.Entry; // move SL về BE
+                    LogTrade("MOVE BE", t);
+                }
+
+                // ===== 3.4 LOG CURRENT PRICE =====
+                LogRealtimePrice(price, t, btc, eth);
             }
         }
 
@@ -146,27 +165,51 @@ namespace BotTr.Service
             t.CloseTime = DateTime.UtcNow;
             t.CloseReason = reason;
 
-            // ===== RESULT =====
-            string result;
-            if (t.Type == "BUY")
-                result = price > t.Entry ? "WIN" : "LOSS";
-            else
-                result = price < t.Entry ? "WIN" : "LOSS";
+            string result = (t.Type == "BUY" && price > t.Entry) || (t.Type == "SELL" && price < t.Entry) ? "WIN" : "LOSS";
 
-            Console.WriteLine($"CLOSE {t.Type} @ {price} => {result} ({reason})");
-
-            // ===== LOG =====
-            File.AppendAllText("log.csv",
-                $"{DateTime.Now},{t.Type},{t.Entry},{t.Exit},{result},{reason}\n");
-
-            // ===== ANALYSIS =====
+            LogTrade($"CLOSE ({reason})", t, result);
             AnalyzeTrade(t);
         }
 
-        // ===== ANALYSIS ONLY (KHÔNG ẢNH HƯỞNG TRADE) =====
+        // ===== LOG METHODS =====
+        private void LogTrade(string stage, PaperTrade t, string result = "")
+        {
+            string log = $"{DateTime.Now},{stage},{t.Type},{t.Entry},{t.SL},{t.TP},{t.Exit},{result},{t.CloseReason}";
+            Console.WriteLine(log);
+            File.AppendAllText("log.csv", log + "\n");
+        }
+
+        private void LogPending(string stage, TradeSignal s)
+        {
+            string log = $"{DateTime.Now},{stage},{s.Type},{s.EntryZoneLow},{s.EntryZoneHigh},{s.SL},{s.TP}";
+            Console.WriteLine(log);
+            File.AppendAllText("log.csv", log + "\n");
+        }
+
+        private void LogRealtimePrice(decimal price, PaperTrade t, List<Candle> btc, List<Candle> eth)
+        {
+            string smt = "";
+            string sweep = "";
+
+            if (btc != null && eth != null)
+            {
+                bool smtBull = SMCService.BullishSMT(btc, eth);
+                bool smtBear = SMCService.BearishSMT(btc, eth);
+                smt = $"SMT Bull:{smtBull} Bear:{smtBear}";
+
+                bool sweepLow = SMCService.SweepLow(btc);
+                bool sweepHigh = SMCService.SweepHigh(btc);
+                sweep = $"Sweep Low:{sweepLow} High:{sweepHigh}";
+            }
+
+            string log = $"{DateTime.Now},PRICE_UPDATE,{price},{smt},{sweep}";
+            Console.WriteLine(log);
+            File.AppendAllText("log.csv", log + "\n");
+        }
+
+        // ===== ANALYSIS ONLY =====
         private void AnalyzeTrade(PaperTrade t)
         {
-            // TODO: bạn thay bằng data thật từ SMCService
             var analysis = new TradeAnalysis
             {
                 Spread = GetSpread(),
@@ -176,26 +219,19 @@ namespace BotTr.Service
             };
 
             string reason = "UNKNOWN";
-
-            if (analysis.Spread > 0.5m)
-                reason = "HIGH_SPREAD";
-            else if (analysis.Trend < 0)
-                reason = "AGAINST_TREND";
-            else if (analysis.Volume < 800)
-                reason = "LOW_VOLUME";
-            else if (analysis.Session == "ASIA")
-                reason = "BAD_SESSION";
+            if (analysis.Spread > 0.5m) reason = "HIGH_SPREAD";
+            else if (analysis.Trend < 0) reason = "AGAINST_TREND";
+            else if (analysis.Volume < 800) reason = "LOW_VOLUME";
+            else if (analysis.Session == "ASIA") reason = "BAD_SESSION";
 
             Console.WriteLine($"ANALYSIS: {reason}");
-
-            // log riêng để train AI sau
             File.AppendAllText("log_ai.csv",
                 $"{analysis.Spread},{analysis.Trend},{analysis.Volume},{analysis.Session},{reason}\n");
         }
 
-        // ===== MOCK (SAU THAY DATA THẬT) =====
+        // ===== MOCK =====
         private decimal GetSpread() => 0.2m;
-        private int GetTrend() => 1; // 1 up, -1 down
+        private int GetTrend() => 1;
         private decimal GetVolume() => 1000;
         private string GetSession()
         {

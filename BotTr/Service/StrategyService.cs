@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection.Metadata;
 using System.Text;
 using System.Threading.Tasks;
 using BotTr.Model;
@@ -22,15 +23,25 @@ namespace BotTr.Service
             if (btc.Count < 50 || eth.Count < 50 || h1.Count < 20)
                 return null;
 
-            if (!SMCService.IsTradingSession())
+            var atr = Indicator.ATR(btc);
+
+            if (atr < 40 || atr > 150)
+            {
+                Console.WriteLine($"❌ ATR không đẹp: {atr}");
                 return null;
+            }
 
             int i = btc.Count - 2;
             var last = btc[i];
 
             // ===== 1. TREND H1 =====
-            var trend = SMCService.GetStructureTrend(h1);
-            Console.WriteLine($"[H1 TREND] {trend}");
+            var trend = SMCService.GetTradeSignal(h1);
+            Console.WriteLine($"[H1 GetTradeSignal TREND] {trend}");
+
+            var info = SMCService.GetFullSMCInfoWithPrice(h1);
+            Console.WriteLine($"Trend GetFullSMCInfoWithPrice: {info.trend} | Signal: {info.signal}");
+            Console.WriteLine($"Range: {info.rangeLow} - {info.rangeHigh} ({info.rangePercent:F2}%)");
+            Console.WriteLine($"Current Price: {info.currentPrice}");
 
             if (trend == "SIDEWAY")
                 return null;
@@ -47,8 +58,10 @@ namespace BotTr.Service
             Console.WriteLine($"[SWEEP] Low:{sweepLow} High:{sweepHigh}");
 
             // ===== 4. MOMENTUM FILTER (THAY CHOCH) =====
-            bool bullMomentum = Indicator.IsBullMomentum(btc);
-            bool bearMomentum = Indicator.IsBearMomentum(btc);
+            bool bullMomentum = Indicator.IsStrongBull(btc)
+                    || Indicator.IsBullMomentum(btc);
+            bool bearMomentum = Indicator.IsStrongBear(btc)
+                    || Indicator.IsBearMomentum(btc);
 
             Console.WriteLine($"[MOMENTUM] Bull:{bullMomentum} Bear:{bearMomentum}");
 
@@ -175,5 +188,7 @@ namespace BotTr.Service
             else // SELL
                 return entry - risk * rr;
         }
+
+
     }
 }

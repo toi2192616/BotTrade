@@ -9,47 +9,16 @@ namespace BotTr.Model
     public static class Indicator
     {
         // =========================
-        // EMA (LAST VALUE - FASTEST)
-        // =========================
-        public static decimal EMA_Last(List<Candle> candles, int period)
-        {
-            if (candles == null || candles.Count < period)
-                return 0;
-
-            decimal multiplier = 2m / (period + 1);
-
-            decimal ema = candles.Take(period).Average(x => x.Close);
-
-            for (int i = period; i < candles.Count; i++)
-            {
-                ema = ((candles[i].Close - ema) * multiplier) + ema;
-            }
-
-            return ema;
-        }
-
-        // =========================
-        // SMA (LAST)
-        // =========================
-        public static decimal SMA_Last(List<Candle> candles, int period)
-        {
-            if (candles == null || candles.Count < period)
-                return 0;
-
-            return candles.Skip(candles.Count - period).Average(x => x.Close);
-        }
-
-        // =========================
-        // ATR (Volatility Filter)
+        // ATR (Volatility - optional filter)
         // =========================
         public static decimal ATR(List<Candle> candles, int period = 14)
         {
             if (candles == null || candles.Count < period + 1)
                 return 0;
 
-            var trs = new List<decimal>();
+            decimal sumTR = 0;
 
-            for (int i = 1; i < candles.Count; i++)
+            for (int i = candles.Count - period; i < candles.Count; i++)
             {
                 var high = candles[i].High;
                 var low = candles[i].Low;
@@ -58,127 +27,87 @@ namespace BotTr.Model
                 var tr = Math.Max(high - low,
                          Math.Max(Math.Abs(high - prevClose), Math.Abs(low - prevClose)));
 
-                trs.Add(tr);
+                sumTR += tr;
             }
 
-            return trs.Skip(trs.Count - period).Average();
+            return sumTR / period;
         }
 
         // =========================
-        // RSI (14 default)
+        // STRONG CANDLE (KEY)
         // =========================
-        public static decimal RSI(List<Candle> candles, int period = 14)
+        public static bool IsStrongBull(List<Candle> c)
         {
-            if (candles == null || candles.Count < period + 1)
-                return 50;
+            int i = c.Count - 2;
 
-            decimal gain = 0;
-            decimal loss = 0;
+            var body = Math.Abs(c[i].Close - c[i].Open);
+            var range = c[i].High - c[i].Low;
 
-            for (int i = candles.Count - period; i < candles.Count; i++)
-            {
-                var change = candles[i].Close - candles[i - 1].Close;
+            if (range == 0) return false;
 
-                if (change > 0)
-                    gain += change;
-                else
-                    loss -= change;
-            }
+            return c[i].Close > c[i].Open &&
+                   body / range > 0.6m; // ít râu → lực mạnh
+        }
 
-            if (loss == 0) return 100;
-            if (gain == 0) return 0;
+        public static bool IsStrongBear(List<Candle> c)
+        {
+            int i = c.Count - 2;
 
-            var rs = gain / loss;
-            return 100 - (100 / (1 + rs));
+            var body = Math.Abs(c[i].Close - c[i].Open);
+            var range = c[i].High - c[i].Low;
+
+            if (range == 0) return false;
+
+            return c[i].Close < c[i].Open &&
+                   body / range > 0.6m;
         }
 
         // =========================
-        // TREND (EMA 50/200)
+        // BREAK STRUCTURE NHỎ (Momentum thật)
         // =========================
-        public static string GetTrend(List<Candle> candles)
+        public static bool BreakPrevHigh(List<Candle> c)
         {
-            var ema50 = EMA_Last(candles, 50);
-            var ema200 = EMA_Last(candles, 200);
+            int i = c.Count - 2;
+            return c[i].Close > c[i - 1].High;
+        }
 
-            return ema50 > ema200 ? "BUY" : "SELL";
+        public static bool BreakPrevLow(List<Candle> c)
+        {
+            int i = c.Count - 2;
+            return c[i].Close < c[i - 1].Low;
         }
 
         // =========================
-        // VOLATILITY CHECK (ATR)
+        // FINAL MOMENTUM (BEST)
         // =========================
-        public static bool IsHighVolatility(List<Candle> candles, decimal minAtr)
+        public static bool IsBullMomentum(List<Candle> c)
         {
-            var atr = ATR(candles);
-            return atr >= minAtr;
+            return IsStrongBull(c) || BreakPrevHigh(c);
+        }
+
+        public static bool IsBearMomentum(List<Candle> c)
+        {
+            return IsStrongBear(c) || BreakPrevLow(c);
         }
 
         // =========================
-        // MOMENTUM FILTER (RSI)
+        // SIDEWAY FILTER (rất quan trọng)
         // =========================
-        public static bool IsBullMomentum(List<Candle> candles)
+        public static bool IsSideway(List<Candle> c, decimal thresholdPercent = 0.003m)
         {
-            return RSI(candles) > 50;
-        }
+            int lookback = 10;
 
-        public static bool IsBearMomentum(List<Candle> candles)
-        {
-            return RSI(candles) < 50;
-        }
+            if (c.Count < lookback)
+                return true;
 
-        // =========================
-        // REVERSAL DETECTION (CHOCH)
-        // =========================
-        public static bool IsReversalBear(List<Candle> candles)
-        {
-            if (candles.Count < 5) return false;
+            var recent = c.Skip(c.Count - lookback).ToList();
 
-            int i = candles.Count - 2;
+            var high = recent.Max(x => x.High);
+            var low = recent.Min(x => x.Low);
 
-            var prevLow = candles[i - 2].Low;
+            var range = (high - low) / low;
 
-            return candles[i].Close < prevLow;
-        }
-
-        public static bool IsReversalBull(List<Candle> candles)
-        {
-            if (candles.Count < 5) return false;
-
-            int i = candles.Count - 2;
-
-            var prevHigh = candles[i - 2].High;
-
-            return candles[i].Close > prevHigh;
-        }
-
-        // =========================
-        // STRONG REVERSAL (2 CANDLES)
-        // =========================
-        public static bool StrongBearishReversal(List<Candle> candles)
-        {
-            if (candles.Count < 5) return false;
-
-            int i = candles.Count - 2;
-
-            var c1 = candles[i - 1];
-            var c2 = candles[i];
-
-            return c1.Close > c1.Open &&   // nến xanh
-                   c2.Close < c2.Open &&   // nến đỏ
-                   c2.Close < c1.Low;
-        }
-
-        public static bool StrongBullishReversal(List<Candle> candles)
-        {
-            if (candles.Count < 5) return false;
-
-            int i = candles.Count - 2;
-
-            var c1 = candles[i - 1];
-            var c2 = candles[i];
-
-            return c1.Close < c1.Open &&   // nến đỏ
-                   c2.Close > c2.Open &&   // nến xanh
-                   c2.Close > c1.High;
+            return range < thresholdPercent; // nhỏ → sideway
         }
     }
 }
